@@ -28,51 +28,236 @@
 	<script src="../../libs/jstree/jstree.js"></script>
 	<script src="../../build/potree/potree.js"></script>
 	<script src="../../libs/plasio/js/laslaz.js"></script>
-	
-	<!-- INCLUDE ADDITIONAL DEPENDENCIES HERE -->
-	<!-- INCLUDE SETTINGS HERE -->
-	
-	<div class="potree_container" style="position: absolute; width: 100%; height: 100%; left: 0px; top: 0px; ">
+
+	<div class="potree_container" style="position: absolute; width: 100%; height: 100%; left: 0px; top: 0px;">
 		<div id="potree_render_area"></div>
-		<div id="potree_sidebar_container"> </div>
 	</div>
-	
+
 	<script type="module">
 
 	import * as THREE from "../../libs/three.js/build/three.module.js";
-	
-		window.viewer = new Potree.Viewer(document.getElementById("potree_render_area"));
-		
-		viewer.setEDLEnabled(true);
-		viewer.setFOV(60);
-		viewer.setPointBudget(1_000_000);
-		viewer.loadSettingsFromURL();
-		
-		viewer.setDescription('Point cloud courtesy of <a href="http://www.weiss-ag.org/" target="_blank">Weiss AG</a>. (60M points)');
-		
-		viewer.loadGUI(() => {
-			viewer.setLanguage('en');
-			$("#menu_tools").next().show();
-			//viewer.toggleSidebar();
+
+	// ── 設定 ──────────────────────────────
+	const OCTREE_MAX_LEVELS = 3;
+	const LOOK_AT_TARGET    = { x: 4, y: 5, z: 7 };
+	const LOOK_AT_THRESHOLD = 5; // 判定角度（度）
+
+	// ── Potree Viewer ─────────────────────
+	window.viewer = new Potree.Viewer(document.getElementById("potree_render_area"));
+
+	viewer.setEDLEnabled(true);
+	viewer.setFOV(60);
+	viewer.setPointBudget(1_000_000);
+	viewer.loadSettingsFromURL();
+
+	viewer.setDescription('Point cloud courtesy of <a href="http://www.weiss-ag.org/" target="_blank">Weiss AG</a>. (60M points)');
+
+	viewer.loadGUI(() => {
+		viewer.setLanguage('en');
+		$("#menu_tools").next().show();
+	});
+
+	// ── 点群ロード ────────────────────────
+	Potree.loadPointCloud("http://5.9.65.151/mschuetz/potree/resources/pointclouds/weiss/LDHI_module/cloud.js", "LDHI Module", function(e) {
+
+		const scene      = viewer.scene;
+		const pointcloud = e.pointcloud;
+
+		const material         = pointcloud.material;
+		material.size          = 1;
+		material.pointSizeType = Potree.PointSizeType.ADAPTIVE;
+		material.shape         = Potree.PointShape.SQUARE;
+
+		scene.addPointCloud(pointcloud);
+
+		// ── AxesHelper ─────────────────────
+		const axesHelper = new THREE.AxesHelper(10);
+		scene.scene.add(axesHelper);
+
+		// ── 状態管理 ───────────────────────
+		let allNodes      = []; // シーンに存在する全ノード
+		let octreeRunning = false;
+		let rootNode      = null;
+		let isTop = false;
+		let topCube = null;
+		const wireMat = new THREE.MeshBasicMaterial({
+			color:       0x00ffff,
+			wireframe:   true,
+			transparent: true,
+			opacity:     1
 		});
-		
-		// Load and add point cloud to scene
-		Potree.loadPointCloud("http://5.9.65.151/mschuetz/potree/resources/pointclouds/weiss/LDHI_module/cloud.js", "LDHI Module", function(e){
-			let scene = viewer.scene;
-			let pointcloud = e.pointcloud;
-			
-			let material = pointcloud.material;
-			material.size = 1;
-			material.pointSizeType = Potree.PointSizeType.ADAPTIVE;
-			material.shape = Potree.PointShape.SQUARE;
-			
-			scene.addPointCloud(pointcloud);
-			
-			viewer.fitToScreen();
+
+		// ── OctreeNode クラス ──────────────
+		class OctreeNode {
+			constructor(size, position, level) {
+				this.size     = size;
+				this.position = position.clone();
+				this.level    = level;
+				this.children = [];
+
+				const geo = new THREE.BoxGeometry(size, size, size);
+				this.mesh = new THREE.Mesh(geo, wireMat);
+				this.mesh.position.copy(position);
+				scene.scene.add(this.mesh);
+				allNodes.push(this); // 生成時に登録
+			}
+
+			decompose(onComplete) {
+				if (this.level >= OCTREE_MAX_LEVELS) {
+					onComplete && onComplete();
+					return;
+				}
+
+				const duration  = (0.5 + Math.random() * 3.9) * 10000; // 100〜400ms
+				const startTime = performance.now();
+				const childSize = this.size / 2;
+				const offset    = childSize / 2;
+
+				// 子キューブを非表示で生成
+				for (let x of [-1, 1])
+					for (let y of [-1, 1])
+						for (let z of [-1, 1]) {
+							const child = new OctreeNode(
+								childSize,
+								this.position.clone().add(new THREE.Vector3(x * offset, y * offset, z * offset)),
+								this.level + 1
+							);
+							child.mesh.material.opacity = 0;
+							this.children.push(child);
+						}
+
+				// 親フェードアウト → 子フェードイン
+				const animate = () => {
+					const t = Math.min((performance.now() - startTime) / duration, 1);
+					this.mesh.material.opacity = 1 - t;
+					this.children.forEach(c => c.mesh.material.opacity = t);
+
+					if (t >= 1) {
+						scene.scene.remove(this.mesh);
+						onComplete && onComplete();
+					} else {
+						requestAnimationFrame(animate);
+					}
+				};
+				requestAnimationFrame(animate);
+			}
+		}
+
+		// ── 分解ロジック ───────────────────
+		function decomposeLevel(nodes, onAllComplete) {
+			if (!nodes.length) { onAllComplete([]); return; }
+
+			let completed   = 0;
+			const nextNodes = [];
+
+			nodes.forEach(node => {
+				node.decompose(() => {
+					nextNodes.push(...node.children);
+					if (++completed === nodes.length) onAllComplete(nextNodes);
+				});
+			});
+		}
+
+		function runOctreeDecompose() {
+			const step = (nodes) => {
+				if (!nodes.length || nodes[0].level >= OCTREE_MAX_LEVELS) {
+					octreeRunning = false;
+					return;
+				}
+				decomposeLevel(nodes, step);
+			};
+			step([rootNode]);
+		}
+
+		// ── Octreeリセット（即削除） ────────
+		function resetOctree() {
+			allNodes.forEach(node => scene.scene.remove(node.mesh));
+			allNodes      = [];
+			rootNode      = null;
+			octreeRunning = false;
+			isTop = false;
+			scene.scene.remove(topCube);
+			topCube = null;
+		}
+
+		// ── Octree初期化（新規生成） ────────
+		function initOctree() {
+			rootNode = new OctreeNode(2, new THREE.Vector3(3.25, 4.8, 7.65), 0);
+			octreeRunning = true;
+			runOctreeDecompose();
+		}
+
+		// ── 視線判定リング ─────────────────
+		const ring = new THREE.Mesh(
+			new THREE.TorusGeometry(Math.tan(THREE.MathUtils.degToRad(LOOK_AT_THRESHOLD)) * 10, 0.03, 16, 64),
+			new THREE.MeshBasicMaterial({ color: 0xff0000, opacity: 0.5, transparent: true })
+		);
+		scene.scene.add(ring);
+
+		// ── 視線判定関数 ───────────────────
+		function isCameraLookingAt(target, thresholdDeg = LOOK_AT_THRESHOLD) {
+			const camera = viewer.scene.cameraP;
+			const dir    = new THREE.Vector3();
+			camera.getWorldDirection(dir);
+
+			const toTarget = new THREE.Vector3(target.x, target.y, target.z)
+				.sub(camera.position)
+				.normalize();
+
+			const angleDeg = THREE.MathUtils.radToDeg(dir.angleTo(toTarget));
+			return angleDeg < thresholdDeg;
+		}
+
+		// ── 毎フレーム更新 ─────────────────
+		viewer.addEventListener("update", () => {
+			const camera = viewer.scene.cameraP;
+			const dist   = 10;
+
+			const dir = new THREE.Vector3();
+			camera.getWorldDirection(dir);
+
+			// リングをカメラ前方に配置・向きを合わせる
+			ring.position.copy(camera.position).addScaledVector(dir, dist);
+			ring.quaternion.copy(camera.quaternion);
+
+			const looking = isCameraLookingAt(LOOK_AT_TARGET);
+			ring.material.color.set(looking ? 0x00ff00 : 0xff0000);
+
+			if (looking) {
+				// 見ている：Octreeが無ければ新規生成して分解開始
+				if (!octreeRunning && rootNode === null) {
+					initOctree();
+				}
+
+				// TOP
+				if (isTop == false)
+				{
+					var random = Math.floor( Math.random() * 100 );
+					console.log(random);
+					if (random == 10)
+					{
+						isTop = true;
+
+						const geometry = new THREE.BoxGeometry( 0.5, 0.5, 0.5 );
+						topCube = new THREE.Mesh( geometry, wireMat );
+						scene.scene.add( topCube );
+						topCube.position.set(3.3,4.7,8.9);
+					}
+				}
+
+			} else {
+				// 見ていない：存在していれば即リセット
+				if (rootNode !== null) {
+					resetOctree();
+				}
+			}
+
 		});
-		
+
+		viewer.fitToScreen();
+	});
+
 	</script>
-	
-	
-  </body>
+
+</body>
 </html>
